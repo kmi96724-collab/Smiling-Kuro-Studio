@@ -1,0 +1,6 @@
+{
+  "name": "Smiling Kuro Studio",
+  "description": "বাংলা টেক্সট-টু-স্পিচ কনভার্টার, টেক্সট-টু-অ্যানিমেশন ভিডিও স্টুডিও, কুরো এআই চ্যাটবট ও ভয়েস কমান্ড সহ সম্পূর্ণ ফ্রি বাংলা ভয়েস স্টুডিও।",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
