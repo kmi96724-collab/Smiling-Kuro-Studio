@@ -1,32 +1,67 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookmarkPlus,
+  CheckCircle2,
   Download,
   Loader2,
   Pause,
   Play,
-  Plus,
   RotateCcw,
   Share2,
   Sparkles,
-  Trash2,
   Volume2,
 } from "lucide-react";
 import {
   ASSETS,
+  VOICE_PRESETS,
+  type CartoonAction,
+  type CartoonCharacter,
+  type CartoonEnvironment,
+  type CartoonEnvironmentSpec,
+  type GeminiVoiceName,
   type VideoAnimationId,
   type VideoAspect,
   type VideoScene,
   type VideoThemeId,
 } from "../types";
-import { downloadBlob, formatDuration, makeId, sanitizeFilename, shareMediaFile } from "../lib/audio";
+import {
+  base64ToBlob,
+  concatAudioBlobsToWav,
+  downloadBlob,
+  extractAudioEnvelope,
+  formatDuration,
+  makeId,
+  sanitizeFilename,
+  shareMediaFile,
+} from "../lib/audio";
+import {
+  detectEnvironmentSpecFromText,
+  drawCartoonFrame,
+  getDefaultCartoonData,
+} from "../lib/cartoonRenderer";
 
 interface VideoStudioProps {
   scriptSeedText: string;
   attachedAudioUrl: string;
+  attachedAudioBlob?: Blob | null;
   attachedAudioTitle: string;
   attachedAudioDuration: number;
-  onSaveProject: (title: string, aspect: VideoAspect, theme: VideoThemeId, animation: VideoAnimationId, scenes: VideoScene[]) => void;
+  initialProject?: {
+    title: string;
+    aspect: VideoAspect;
+    theme: VideoThemeId;
+    animation: VideoAnimationId;
+    scenes: VideoScene[];
+    characters?: CartoonCharacter[];
+  } | null;
+  onSaveProject: (
+    title: string,
+    aspect: VideoAspect,
+    theme: VideoThemeId,
+    animation: VideoAnimationId,
+    scenes: VideoScene[],
+    characters: CartoonCharacter[]
+  ) => void;
   onNotify: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
@@ -36,19 +71,42 @@ const ASPECT_DIMS: Record<VideoAspect, { w: number; h: number; label: string }> 
   "1:1": { w: 960, h: 960, label: "স্কয়ার 1:1" },
 };
 
-const THEMES: Array<{ id: VideoThemeId; label: string; bgPreview?: string }> = [
-  { id: "aurora", label: "আকাশী অরোরা", bgPreview: ASSETS.auroraBg },
-  { id: "starlight", label: "রাতের নক্ষত্র", bgPreview: ASSETS.starlightBg },
-  { id: "wave", label: "অ্যাকোস্টিক ওয়েভ" },
-  { id: "minimal", label: "মিনিমাল স্টুডিও" },
+const THEMES: Array<{ id: VideoThemeId; label: string }> = [
+  { id: "cartoon", label: "২ডি কার্টুন" },
+  { id: "aurora", label: "অরোরা" },
+  { id: "starlight", label: "রাতের আকাশ" },
+  { id: "wave", label: "ওয়েভ" },
+  { id: "minimal", label: "মিনিমাল" },
 ];
 
-const ANIMATIONS: Array<{ id: VideoAnimationId; label: string }> = [
-  { id: "fade-up", label: "ফেড আপ" },
-  { id: "typewriter", label: "টাইপরাইটার" },
-  { id: "slide", label: "স্লাইড ইন" },
-  { id: "focus", label: "সিনেমাটিক ফোকাস" },
-];
+const SHIRT_PALETTE = ["#8CB7E8", "#2E8B57", "#DCE3EA", "#6C768F", "#E07A5F", "#8A7DB8", "#E6B84C"];
+
+function cleanSpokenLine(scene: VideoScene): string {
+  const base = (scene.spokenText || scene.caption || "").trim();
+  const stripped = base
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/\*[^*]*\*/g, " ")
+    .trim();
+  const colonIdx = stripped.indexOf(":");
+  const bColonIdx = stripped.indexOf("ঃ");
+  const splitIdx =
+    colonIdx > 0 && colonIdx < 28
+      ? colonIdx
+      : bColonIdx > 0 && bColonIdx < 28
+      ? bColonIdx
+      : -1;
+  if (splitIdx > 0) {
+    const rest = stripped.slice(splitIdx + 1).trim();
+    if (rest) return rest;
+  }
+  return stripped;
+}
+
+function toBanglaDigits(num: number): string {
+  const map = ["০", "১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯"];
+  return String(num).replace(/\d/g, (d) => map[Number(d)] || d);
+}
 
 function wrapTextLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
   const words = text.split(/\s+/).filter(Boolean);
@@ -67,55 +125,94 @@ function wrapTextLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: nu
   return lines;
 }
 
-function splitScriptToScenes(raw: string): VideoScene[] {
-  const cleaned = raw.trim();
-  if (!cleaned) {
-    return [
-      {
-        id: makeId("sc"),
-        heading: "Smiling Kuro Studio",
-        caption: "আপনার বাংলা স্ক্রিপ্ট থেকে সহজেই অ্যানিমেশন ভিডিও তৈরি করুন।",
-        durationSec: 4,
-      },
-      {
-        id: makeId("sc"),
-        heading: "আকাশী কণ্ঠ ও ছন্দ",
-        caption: "যেকোনো গল্প, কবিতা বা সংবাদ মুহূর্তেই হয়ে উঠবে দৃষ্টিনন্দন ভিডিও।",
-        durationSec: 4,
-      },
-    ];
+function getVoiceForScene(
+  scene: VideoScene,
+  characters: CartoonCharacter[]
+): { voice: GeminiVoiceName; style: string } {
+  if (scene.speechType === "narration") {
+    return {
+      voice: "Charon",
+      style: "Deep, expressive, cinematic Bengali story narrator",
+    };
   }
-
-  const parts = cleaned
-    .split(/(?<=[।?!.\n])\s*/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 2);
-
-  const chunks = parts.length > 0 ? parts.slice(0, 8) : [cleaned];
-  return chunks.map((line, idx) => ({
-    id: makeId("sc"),
-    heading: `দৃশ্য ${idx + 1}`,
-    caption: line,
-    durationSec: Math.max(3, Math.min(8, Math.ceil(line.length / 18))),
-  }));
+  const idx = Math.max(
+    0,
+    characters.findIndex((c) => c.id === scene.speakerId)
+  );
+  const ch = characters[idx] || characters[0];
+  const fallbackVoice: GeminiVoiceName =
+    ch?.gender === "female"
+      ? idx % 2 === 0
+        ? "Kore"
+        : "Zephyr"
+      : (["Puck", "Charon", "Fenrir"] as GeminiVoiceName[])[idx % 3];
+  const voice = ch?.voice || fallbackVoice;
+  const preset = VOICE_PRESETS.find((v) => v.voice === voice);
+  const tone =
+    scene.action === "happy"
+      ? "warm and cheerful"
+      : scene.action === "worried"
+      ? "anxious, tense, slightly breathless"
+      : scene.action === "sad"
+      ? "soft, emotional, melancholic"
+      : scene.action === "surprised"
+      ? "curious and surprised"
+      : scene.action === "pointing"
+      ? "confident and assertive"
+      : scene.action === "thinking"
+      ? "thoughtful and calm"
+      : "natural conversational";
+  return {
+    voice,
+    style: `${preset?.defaultStyle || "Clear Bengali cartoon character voice"}. Tone: ${tone}`,
+  };
 }
 
 export const VideoStudio: React.FC<VideoStudioProps> = ({
   scriptSeedText,
   attachedAudioUrl,
+  attachedAudioBlob = null,
   attachedAudioTitle,
   attachedAudioDuration,
+  initialProject,
   onSaveProject,
   onNotify,
 }) => {
-  const [title, setTitle] = useState("আমার বাংলা অ্যানিমেশন");
-  const [aspect, setAspect] = useState<VideoAspect>("16:9");
-  const [theme, setTheme] = useState<VideoThemeId>("aurora");
-  const [animation, setAnimation] = useState<VideoAnimationId>("fade-up");
+  const defaultCartoon = useMemo(() => getDefaultCartoonData(), []);
+
+  const [title, setTitle] = useState(initialProject?.title || defaultCartoon.title);
+  const [directorSummary, setDirectorSummary] = useState("");
+  const [aspect, setAspect] = useState<VideoAspect>(initialProject?.aspect || "16:9");
+  const [theme, setTheme] = useState<VideoThemeId>(initialProject?.theme || "cartoon");
+  const [animation] = useState<VideoAnimationId>(initialProject?.animation || "fade-up");
   const [useAudioTrack, setUseAudioTrack] = useState(Boolean(attachedAudioUrl));
-  const [scenes, setScenes] = useState<VideoScene[]>(() => splitScriptToScenes(scriptSeedText));
-  const [aiPrompt, setAiPrompt] = useState("");
-  const [isPlanning, setIsPlanning] = useState(false);
+
+  const [characters, setCharacters] = useState<CartoonCharacter[]>(
+    initialProject?.characters && initialProject.characters.length > 0
+      ? initialProject.characters
+      : defaultCartoon.characters
+  );
+  const [scenes, setScenes] = useState<VideoScene[]>(
+    initialProject?.scenes && initialProject.scenes.length > 0
+      ? initialProject.scenes
+      : defaultCartoon.scenes
+  );
+  const [scriptText, setScriptText] = useState(scriptSeedText || "");
+
+  // Unified AI directing + voice-sync status
+  const [buildPhase, setBuildPhase] = useState<"idle" | "planning" | "voicing">("idle");
+  const [buildStatusText, setBuildStatusText] = useState("");
+
+  // Synced per-scene multi-voice master audio
+  const [syncedAudioBlob, setSyncedAudioBlob] = useState<Blob | null>(null);
+  const [syncedAudioUrl, setSyncedAudioUrl] = useState("");
+  const [syncedAudioDuration, setSyncedAudioDuration] = useState(0);
+  const [syncedEnvelope, setSyncedEnvelope] = useState<number[]>([]);
+  const [preferSyncedAudio, setPreferSyncedAudio] = useState(true);
+
+  // Decoded envelope & real duration for attached Voice Studio audio
+  const [attachedEnvelope, setAttachedEnvelope] = useState<number[]>([]);
+  const [attachedRealDuration, setAttachedRealDuration] = useState(0);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -147,10 +244,58 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
   }, []);
 
   useEffect(() => {
-    if (attachedAudioUrl) {
-      setUseAudioTrack(true);
+    let cancelled = false;
+    if (!attachedAudioBlob) {
+      setAttachedEnvelope([]);
+      setAttachedRealDuration(0);
+      return;
     }
-  }, [attachedAudioUrl]);
+    extractAudioEnvelope(attachedAudioBlob, 30)
+      .then(({ duration, envelope }) => {
+        if (!cancelled) {
+          setAttachedRealDuration(duration);
+          setAttachedEnvelope(envelope);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAttachedEnvelope([]);
+          setAttachedRealDuration(attachedAudioDuration || 0);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [attachedAudioBlob, attachedAudioDuration]);
+
+  useEffect(() => {
+    if (attachedAudioUrl && !syncedAudioUrl) {
+      setUseAudioTrack(true);
+      setPreferSyncedAudio(false);
+    }
+  }, [attachedAudioUrl, syncedAudioUrl]);
+
+  useEffect(() => {
+    if (initialProject) {
+      setTitle(initialProject.title);
+      setAspect(initialProject.aspect);
+      setTheme(initialProject.theme);
+      setScenes(initialProject.scenes);
+      if (initialProject.characters && initialProject.characters.length > 0) {
+        setCharacters(initialProject.characters);
+      }
+      setDirectorSummary("");
+      setSyncedAudioBlob(null);
+      setSyncedAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return "";
+      });
+      setSyncedAudioDuration(0);
+      setSyncedEnvelope([]);
+      setCurrentTime(0);
+      setIsPlaying(false);
+    }
+  }, [initialProject]);
 
   useEffect(() => {
     return () => {
@@ -158,197 +303,178 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     };
   }, [exportedUrl]);
 
+  useEffect(() => {
+    return () => {
+      if (syncedAudioUrl) URL.revokeObjectURL(syncedAudioUrl);
+    };
+  }, [syncedAudioUrl]);
+
+  const hasSynced = Boolean(syncedAudioBlob && syncedAudioUrl && syncedAudioDuration > 0.2);
+  const hasAttached = Boolean(attachedAudioUrl && (attachedAudioBlob || attachedAudioDuration > 0));
+  const usingSynced = useAudioTrack && hasSynced && (preferSyncedAudio || !hasAttached);
+  const usingAttached = useAudioTrack && !usingSynced && hasAttached;
+
+  const activeAudioUrl = usingSynced ? syncedAudioUrl : usingAttached ? attachedAudioUrl : "";
+  const activeAudioBlob = usingSynced ? syncedAudioBlob : usingAttached ? attachedAudioBlob : null;
+  const activeAudioDuration = usingSynced
+    ? syncedAudioDuration
+    : usingAttached
+    ? attachedRealDuration || attachedAudioDuration
+    : 0;
+  const activeEnvelope = usingSynced ? syncedEnvelope : usingAttached ? attachedEnvelope : [];
+  const hasRealAudio = Boolean(useAudioTrack && activeAudioUrl && activeAudioDuration > 0.2);
+
+  const hasExactSceneTimestamps = useMemo(() => {
+    if (!usingSynced || scenes.length === 0) return false;
+    return scenes.every(
+      (sc) =>
+        typeof sc.startSec === "number" &&
+        typeof sc.endSec === "number" &&
+        Number.isFinite(sc.startSec) &&
+        Number.isFinite(sc.endSec) &&
+        sc.endSec > sc.startSec
+    );
+  }, [usingSynced, scenes]);
+
   const totalSceneDuration = useMemo(
-    () => Math.max(1, scenes.reduce((sum, s) => sum + Math.max(2, s.durationSec), 0)),
+    () => Math.max(1, scenes.reduce((sum, s) => sum + Math.max(1.5, s.durationSec), 0)),
     [scenes]
   );
 
-  const totalDuration = useAudioTrack && attachedAudioDuration > 1 ? Math.max(totalSceneDuration, attachedAudioDuration) : totalSceneDuration;
+  const totalDuration = useMemo(() => {
+    if (hasRealAudio && activeAudioDuration > 0.2) return activeAudioDuration;
+    return totalSceneDuration;
+  }, [hasRealAudio, activeAudioDuration, totalSceneDuration]);
 
-  const drawFrame = (ctx: CanvasRenderingContext2D, w: number, h: number, timeSec: number) => {
-    const clampedT = Math.max(0, Math.min(totalDuration, timeSec));
-
-    // Background layer
-    ctx.fillStyle = "#070D17";
-    ctx.fillRect(0, 0, w, h);
-
-    const drawCover = (img: HTMLImageElement, zoom = 1.04) => {
-      const iw = img.naturalWidth || 16;
-      const ih = img.naturalHeight || 9;
-      const scale = Math.max(w / iw, h / ih) * (zoom + 0.03 * Math.sin(clampedT * 0.4));
-      const dw = iw * scale;
-      const dh = ih * scale;
-      const dx = (w - dw) / 2 + Math.sin(clampedT * 0.25) * 14;
-      const dy = (h - dh) / 2;
-      ctx.drawImage(img, dx, dy, dw, dh);
-    };
-
-    if (theme === "aurora" && auroraImgRef.current) {
-      drawCover(auroraImgRef.current);
-      const scrim = ctx.createLinearGradient(0, 0, 0, h);
-      scrim.addColorStop(0, "rgba(7, 13, 23, 0.52)");
-      scrim.addColorStop(0.5, "rgba(7, 13, 23, 0.38)");
-      scrim.addColorStop(1, "rgba(7, 13, 23, 0.82)");
-      ctx.fillStyle = scrim;
-      ctx.fillRect(0, 0, w, h);
-    } else if (theme === "starlight" && starlightImgRef.current) {
-      drawCover(starlightImgRef.current);
-      const scrim = ctx.createLinearGradient(0, 0, 0, h);
-      scrim.addColorStop(0, "rgba(7, 13, 23, 0.48)");
-      scrim.addColorStop(0.6, "rgba(7, 13, 23, 0.42)");
-      scrim.addColorStop(1, "rgba(7, 13, 23, 0.86)");
-      ctx.fillStyle = scrim;
-      ctx.fillRect(0, 0, w, h);
-    } else if (theme === "wave") {
-      const grad = ctx.createRadialGradient(w * 0.5, h * 0.45, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.7);
-      grad.addColorStop(0, "#0F294A");
-      grad.addColorStop(0.55, "#091528");
-      grad.addColorStop(1, "#050A14");
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
+  // Precompute display start times per scene for clickable storyboard rows
+  const sceneTimeline = useMemo(() => {
+    const out: Array<{ id: string; startSec: number; endSec: number }> = [];
+    if (hasExactSceneTimestamps) {
+      scenes.forEach((sc) => {
+        out.push({ id: sc.id, startSec: sc.startSec ?? 0, endSec: sc.endSec ?? sc.durationSec });
+      });
     } else {
-      const grad = ctx.createLinearGradient(0, 0, w, h);
-      grad.addColorStop(0, "#0A1424");
-      grad.addColorStop(1, "#060B14");
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
+      const scale = totalDuration / totalSceneDuration;
+      let cursor = 0;
+      scenes.forEach((sc) => {
+        const dur = Math.max(0.8, sc.durationSec * scale);
+        out.push({ id: sc.id, startSec: cursor, endSec: cursor + dur });
+        cursor += dur;
+      });
     }
+    return out;
+  }, [hasExactSceneTimestamps, scenes, totalDuration, totalSceneDuration]);
 
-    // Subtle floating sky-blue particles
-    for (let i = 0; i < 18; i++) {
-      const px = ((i * 197 + clampedT * (14 + (i % 5) * 6)) % (w + 40)) - 20;
-      const py = ((i * 113 + Math.sin(clampedT * 0.8 + i) * 32) % h + h) % h;
-      const r = 1.6 + (i % 3) * 1.1;
-      ctx.fillStyle = `rgba(125, 211, 252, ${0.12 + (i % 4) * 0.05})`;
-      ctx.beginPath();
-      ctx.arc(px, py, r, 0, Math.PI * 2);
-      ctx.fill();
-    }
+  const activeSceneIndex = useMemo(() => {
+    const idx = sceneTimeline.findIndex((seg) => currentTime < seg.endSec);
+    return idx >= 0 ? idx : Math.max(0, scenes.length - 1);
+  }, [currentTime, sceneTimeline, scenes.length]);
 
-    // Acoustic wave ribbon (stronger in wave theme)
-    const barCount = 34;
-    const waveWidth = Math.min(w * 0.68, 620);
-    const startX = (w - waveWidth) / 2;
-    const barGap = 5;
-    const barW = Math.max(3, (waveWidth - barGap * (barCount - 1)) / barCount);
-    const waveBaseY = h * 0.79;
-    for (let i = 0; i < barCount; i++) {
-      const norm = i / barCount;
-      const amp =
-        (theme === "wave" ? 48 : 22) *
-        Math.sin(norm * Math.PI) *
-        (0.35 + 0.65 * Math.abs(Math.sin(clampedT * 4.2 + i * 0.45)));
-      const bh = Math.max(4, amp);
-      ctx.fillStyle = theme === "wave" ? "rgba(56, 189, 248, 0.75)" : "rgba(56, 189, 248, 0.36)";
-      ctx.beginPath();
-      ctx.roundRect(startX + i * (barW + barGap), waveBaseY - bh / 2, barW, bh, barW / 2);
-      ctx.fill();
-    }
+  const drawFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, w: number, h: number, timeSec: number, playingFlag: boolean) => {
+      const clampedT = Math.max(0, Math.min(totalDuration, timeSec));
 
-    // Determine active scene scaled to totalDuration
-    const scaleFactor = totalDuration / totalSceneDuration;
-    let cursor = 0;
-    let activeScene = scenes[scenes.length - 1] || { id: "0", heading: title, caption: "", durationSec: 4 };
-    let localTime = 0;
-    let localDur = Math.max(2, activeScene.durationSec * scaleFactor);
+      let activeScene = scenes[scenes.length - 1] || defaultCartoon.scenes[0];
+      let localTime = 0;
+      let localDur = Math.max(1.5, activeScene.durationSec);
 
-    for (const sc of scenes) {
-      const dur = Math.max(2, sc.durationSec * scaleFactor);
-      if (clampedT < cursor + dur) {
-        activeScene = sc;
-        localTime = clampedT - cursor;
-        localDur = dur;
-        break;
+      for (let i = 0; i < sceneTimeline.length; i++) {
+        const seg = sceneTimeline[i];
+        if (clampedT < seg.endSec || i === sceneTimeline.length - 1) {
+          activeScene = scenes[i] || activeScene;
+          localTime = Math.max(0, clampedT - seg.startSec);
+          localDur = Math.max(0.5, seg.endSec - seg.startSec);
+          break;
+        }
       }
-      cursor += dur;
-    }
 
-    const enterProgress = Math.min(1, localTime / 0.55);
-    const exitProgress = Math.min(1, Math.max(0, (localDur - localTime) / 0.4));
-    const easeOut = 1 - Math.pow(1 - enterProgress, 3);
-    const alpha = Math.min(easeOut, exitProgress);
+      let speechAmplitude = 0;
+      if (hasRealAudio && activeEnvelope.length > 0) {
+        const envIdx = Math.min(activeEnvelope.length - 1, Math.max(0, Math.floor(clampedT * 30)));
+        speechAmplitude = activeEnvelope[envIdx] || 0;
+      }
 
-    let offsetY = 0;
-    let offsetX = 0;
-    let textScale = 1;
-    let visibleCaption = activeScene.caption;
+      if (theme === "cartoon") {
+        drawCartoonFrame(ctx, w, h, {
+          scene: activeScene,
+          characters,
+          t: clampedT,
+          localTime,
+          localDur,
+          totalProgress: totalDuration > 0 ? clampedT / totalDuration : 0,
+          speechAmplitude,
+          hasRealAudio,
+          isPlaying: playingFlag,
+          animation,
+          logoImg: logoImgRef.current,
+        });
+        return;
+      }
 
-    if (animation === "fade-up") {
-      offsetY = (1 - easeOut) * 26;
-    } else if (animation === "slide") {
-      offsetX = (1 - easeOut) * -60;
-    } else if (animation === "focus") {
-      textScale = 0.94 + easeOut * 0.06;
-    } else if (animation === "typewriter") {
-      const charRatio = Math.min(1, localTime / Math.max(0.9, localDur * 0.62));
-      const count = Math.ceil(activeScene.caption.length * charRatio);
-      visibleCaption = activeScene.caption.slice(0, count);
-    }
+      // Non-cartoon atmospheric themes
+      ctx.fillStyle = "#070D17";
+      ctx.fillRect(0, 0, w, h);
 
-    // Top studio watermark brand mark
-    ctx.save();
-    ctx.globalAlpha = 0.85;
-    if (logoImgRef.current) {
-      const lSize = Math.round(Math.min(w, h) * 0.058);
-      ctx.beginPath();
-      ctx.roundRect(42, 34, lSize, lSize, 10);
-      ctx.clip();
-      ctx.drawImage(logoImgRef.current, 42, 34, lSize, lSize);
-    }
-    ctx.restore();
+      const drawCover = (img: HTMLImageElement, zoom = 1.04) => {
+        const iw = img.naturalWidth || 16;
+        const ih = img.naturalHeight || 9;
+        const scale = Math.max(w / iw, h / ih) * (zoom + 0.03 * Math.sin(clampedT * 0.4));
+        const dw = iw * scale;
+        const dh = ih * scale;
+        ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+      };
 
-    ctx.save();
-    ctx.font = `600 ${Math.round(Math.min(w, h) * 0.026)}px "Plus Jakarta Sans", "Hind Siliguri", sans-serif`;
-    ctx.fillStyle = "rgba(232, 241, 252, 0.82)";
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    const lSize = Math.round(Math.min(w, h) * 0.058);
-    ctx.fillText("Smiling Kuro Studio", 42 + lSize + 14, 34 + lSize / 2);
-    ctx.restore();
+      if (theme === "aurora" && auroraImgRef.current) {
+        drawCover(auroraImgRef.current);
+        ctx.fillStyle = "rgba(7, 13, 23, 0.52)";
+        ctx.fillRect(0, 0, w, h);
+      } else if (theme === "starlight" && starlightImgRef.current) {
+        drawCover(starlightImgRef.current);
+        ctx.fillStyle = "rgba(7, 13, 23, 0.5)";
+        ctx.fillRect(0, 0, w, h);
+      } else if (theme === "wave") {
+        const grad = ctx.createRadialGradient(w * 0.5, h * 0.45, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.7);
+        grad.addColorStop(0, "#0F294A");
+        grad.addColorStop(1, "#050A14");
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+      } else {
+        const grad = ctx.createLinearGradient(0, 0, w, h);
+        grad.addColorStop(0, "#0A1424");
+        grad.addColorStop(1, "#060B14");
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+      }
 
-    // Scene Heading + Caption
-    ctx.save();
-    ctx.translate(w / 2 + offsetX, h * 0.44 + offsetY);
-    ctx.scale(textScale, textScale);
-    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
+      const alpha = Math.min(1, localTime / 0.35, Math.max(0, (localDur - localTime) / 0.3));
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, alpha);
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const headingSize = Math.round(Math.min(w, h) * 0.036);
+      ctx.font = `600 ${headingSize}px "Hind Siliguri", sans-serif`;
+      ctx.fillStyle = "#7DD3FC";
+      ctx.fillText(activeScene.heading, w / 2, h * 0.34);
 
-    const headingSize = Math.round(Math.min(w, h) * 0.036);
-    ctx.font = `600 ${headingSize}px "Hind Siliguri", "Plus Jakarta Sans", sans-serif`;
-    ctx.fillStyle = "#7DD3FC";
-    ctx.fillText(activeScene.heading, 0, -Math.min(w, h) * 0.14);
+      const captionSize = Math.round(Math.min(w, h) * (aspect === "9:16" ? 0.056 : 0.05));
+      ctx.font = `700 ${captionSize}px "Hind Siliguri", sans-serif`;
+      ctx.fillStyle = "#FFFFFF";
+      const lines = wrapTextLines(ctx, activeScene.caption, w * 0.78);
+      const lineH = captionSize * 1.48;
+      lines.forEach((ln, idx) => {
+        ctx.fillText(ln, w / 2, h * 0.52 - ((lines.length - 1) * lineH) / 2 + idx * lineH);
+      });
+      ctx.restore();
 
-    const captionSize = Math.round(Math.min(w, h) * (aspect === "9:16" ? 0.056 : 0.05));
-    ctx.font = `700 ${captionSize}px "Hind Siliguri", "Plus Jakarta Sans", sans-serif`;
-    ctx.fillStyle = "#FFFFFF";
-    ctx.shadowColor = "rgba(4, 14, 28, 0.72)";
-    ctx.shadowBlur = 18;
+      const progressRatio = totalDuration > 0 ? clampedT / totalDuration : 0;
+      ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
+      ctx.fillRect(42, h - 38, w - 84, 4);
+      ctx.fillStyle = "#38BDF8";
+      ctx.fillRect(42, h - 38, Math.max(6, (w - 84) * progressRatio), 4);
+    },
+    [animation, aspect, characters, defaultCartoon.scenes, hasRealAudio, activeEnvelope, sceneTimeline, scenes, theme, totalDuration]
+  );
 
-    const lines = wrapTextLines(ctx, visibleCaption, w * 0.78);
-    const lineHeight = captionSize * 1.48;
-    const totalTextH = lines.length * lineHeight;
-    lines.forEach((ln, idx) => {
-      ctx.fillText(ln, 0, -totalTextH / 2 + lineHeight / 2 + idx * lineHeight + 16);
-    });
-    ctx.restore();
-
-    // Bottom progress bar
-    const progressRatio = totalDuration > 0 ? clampedT / totalDuration : 0;
-    const pBarW = w - 84;
-    const pBarY = h - 38;
-    ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
-    ctx.beginPath();
-    ctx.roundRect(42, pBarY, pBarW, 4, 2);
-    ctx.fill();
-
-    ctx.fillStyle = "#38BDF8";
-    ctx.beginPath();
-    ctx.roundRect(42, pBarY, Math.max(6, pBarW * progressRatio), 4, 2);
-    ctx.fill();
-  };
-
-  // Keep canvas synced during idle or playing
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -358,33 +484,52 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       canvas.height = h;
     }
     const ctx = canvas.getContext("2d");
+    if (!ctx || isPlaying || isExporting) return;
+    drawFrame(ctx, w, h, currentTime, false);
+  }, [aspect, currentTime, drawFrame, isExporting, isPlaying]);
+
+  useEffect(() => {
+    if (!isPlaying || isExporting) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const { w, h } = ASPECT_DIMS[aspect];
+    const ctx = canvas.getContext("2d");
     if (!ctx) return;
-
-    if (!isPlaying && !isExporting) {
-      drawFrame(ctx, w, h, currentTime);
-      return;
-    }
-
-    if (isExporting) return;
 
     let rafId = 0;
     const tick = () => {
-      const elapsed = playOffsetRef.current + (performance.now() - playStartWallRef.current) / 1000;
+      const audioEl = previewAudioRef.current;
+      const elapsed =
+        hasRealAudio && audioEl && !audioEl.paused && Number.isFinite(audioEl.currentTime)
+          ? audioEl.currentTime
+          : playOffsetRef.current + (performance.now() - playStartWallRef.current) / 1000;
+
       if (elapsed >= totalDuration) {
         setCurrentTime(totalDuration);
         setIsPlaying(false);
-        drawFrame(ctx, w, h, totalDuration);
-        if (previewAudioRef.current) previewAudioRef.current.pause();
+        drawFrame(ctx, w, h, totalDuration, false);
+        audioEl?.pause();
         return;
       }
+
       setCurrentTime(elapsed);
-      drawFrame(ctx, w, h, elapsed);
+      drawFrame(ctx, w, h, elapsed, true);
       rafId = requestAnimationFrame(tick);
     };
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  });
+  }, [aspect, drawFrame, hasRealAudio, isExporting, isPlaying, totalDuration]);
+
+  const resetPreview = useCallback(() => {
+    setIsPlaying(false);
+    setCurrentTime(0);
+    playOffsetRef.current = 0;
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current.currentTime = 0;
+    }
+  }, []);
 
   const togglePlay = async () => {
     if (isExporting) return;
@@ -392,11 +537,11 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       setIsPlaying(false);
       previewAudioRef.current?.pause();
     } else {
-      const startAt = currentTime >= totalDuration - 0.1 ? 0 : currentTime;
+      const startAt = currentTime >= totalDuration - 0.12 ? 0 : currentTime;
       setCurrentTime(startAt);
       playOffsetRef.current = startAt;
       playStartWallRef.current = performance.now();
-      if (useAudioTrack && attachedAudioUrl && previewAudioRef.current) {
+      if (hasRealAudio && previewAudioRef.current) {
         previewAudioRef.current.currentTime = startAt;
         try {
           await previewAudioRef.current.play();
@@ -408,23 +553,92 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     }
   };
 
-  const resetPreview = () => {
-    setIsPlaying(false);
-    setCurrentTime(0);
-    playOffsetRef.current = 0;
-    if (previewAudioRef.current) {
-      previewAudioRef.current.pause();
-      previewAudioRef.current.currentTime = 0;
+  const handleScrub = (nextTime: number) => {
+    const clamped = Math.max(0, Math.min(totalDuration, nextTime));
+    setCurrentTime(clamped);
+    playOffsetRef.current = clamped;
+    playStartWallRef.current = performance.now();
+    if (previewAudioRef.current && hasRealAudio) {
+      previewAudioRef.current.currentTime = clamped;
     }
   };
 
-  const handlePlanScenesWithAi = async () => {
-    const prompt = aiPrompt.trim() || scriptSeedText.trim();
+  // Helper to synthesize synced voiceover track for a planned scene list & character cast
+  const synthesizeVoicesForPlan = useCallback(
+    async (planScenes: VideoScene[], planChars: CartoonCharacter[]) => {
+      const sceneBlobs: Blob[] = [];
+      for (let i = 0; i < planScenes.length; i++) {
+        const sc = planScenes[i];
+        const spoken = cleanSpokenLine(sc);
+        setBuildStatusText(
+          `দৃশ্যের ভয়েস তৈরি ও সিঙ্ক হচ্ছে (${toBanglaDigits(i + 1)}/${toBanglaDigits(planScenes.length)})...`
+        );
+        if (!spoken) {
+          throw new Error(`দৃশ্য ${toBanglaDigits(i + 1)}-এর সংলাপ তৈরি করা যায়নি।`);
+        }
+
+        const { voice, style } = getVoiceForScene(sc, planChars);
+        const res = await fetch("/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "single",
+            text: spoken,
+            voice,
+            style,
+            expressive: false,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || `দৃশ্য ${toBanglaDigits(i + 1)}-এর ভয়েস তৈরি ব্যর্থ হয়েছে।`);
+        }
+        sceneBlobs.push(base64ToBlob(data.audioBase64, data.mimeType || "audio/wav"));
+      }
+
+      const merged = await concatAudioBlobsToWav(sceneBlobs, 0.28);
+      setSyncedAudioBlob(merged.blob);
+      setSyncedAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return URL.createObjectURL(merged.blob);
+      });
+      setSyncedAudioDuration(merged.totalDuration);
+      setSyncedEnvelope(merged.envelope);
+      setPreferSyncedAudio(true);
+      setUseAudioTrack(true);
+
+      const syncedScenes = planScenes.map((sc, idx) => {
+        const seg = merged.segments[idx];
+        if (!seg) return sc;
+        return {
+          ...sc,
+          startSec: seg.startSec,
+          endSec: seg.endSec,
+          durationSec: Math.max(0.5, Number(seg.durationSec.toFixed(2))),
+        };
+      });
+      setScenes(syncedScenes);
+      setCurrentTime(0);
+      playOffsetRef.current = 0;
+      return { mergedDuration: merged.totalDuration };
+    },
+    []
+  );
+
+  // ONE-CLICK: AI carefully reads the full script → plans environments, moods, shots, cast → auto-generates synced voices!
+  const handleCreateAnimationFromScript = async () => {
+    const prompt = scriptText.trim() || scriptSeedText.trim();
     if (!prompt) {
-      onNotify("দৃশ্য তৈরির জন্য একটি বিষয় বা স্ক্রিপ্ট লিখুন।", "error");
+      onNotify("অনুগ্রহ করে প্রথমে আপনার বাংলা স্ক্রিপ্টটি লিখুন বা পেস্ট করুন।", "error");
       return;
     }
-    setIsPlanning(true);
+
+    setIsPlaying(false);
+    previewAudioRef.current?.pause();
+    setExportedBlob(null);
+    setBuildPhase("planning");
+    setBuildStatusText("স্ক্রিপ্টটি মনোযোগ দিয়ে পড়ে পরিবেশ, চরিত্র ও দৃশ্য সাজানো হচ্ছে...");
+
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
@@ -432,30 +646,135 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
         body: JSON.stringify({ mode: "video-scenes", prompt }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "দৃশ্য তৈরি ব্যর্থ হয়েছে।");
+      if (!res.ok) throw new Error(data.error || "স্ক্রিপ্ট বিশ্লেষণ করা যায়নি।");
 
       const parsed = data.result as {
         title?: string;
-        scenes?: Array<{ heading?: string; caption?: string; durationSec?: number }>;
+        directorSummary?: string;
+        defaultEnvironment?: CartoonEnvironment;
+        characters?: CartoonCharacter[];
+        scenes?: Array<{
+          heading?: string;
+          caption?: string;
+          spokenText?: string;
+          speechType?: "dialogue" | "narration";
+          cameraShot?: "wide" | "medium" | "closeup";
+          visualNote?: string;
+          durationSec?: number;
+          environment?: CartoonEnvironment;
+          environmentSpec?: Partial<CartoonEnvironmentSpec>;
+          speakerId?: string;
+          action?: CartoonAction;
+          presentCharacterIds?: string[];
+        }>;
       };
 
-      if (parsed?.title) setTitle(parsed.title);
-      if (Array.isArray(parsed?.scenes) && parsed.scenes.length > 0) {
-        setScenes(
-          parsed.scenes.map((sc, i) => ({
-            id: makeId("sc"),
-            heading: sc.heading || `দৃশ্য ${i + 1}`,
-            caption: sc.caption || "",
-            durationSec: Math.max(3, Math.min(10, Number(sc.durationSec) || 4)),
-          }))
+      if (!Array.isArray(parsed?.scenes) || parsed.scenes.length === 0) {
+        throw new Error("স্ক্রিপ্ট থেকে দৃশ্য তৈরি করা যায়নি। একটু বিস্তারিত লিখে আবার চেষ্টা করুন।");
+      }
+
+      if (parsed.title) setTitle(parsed.title);
+      setDirectorSummary(parsed.directorSummary || "");
+
+      const nextChars: CartoonCharacter[] =
+        Array.isArray(parsed.characters) && parsed.characters.length > 0
+          ? parsed.characters.slice(0, 6).map((c, idx) => ({
+              id: c.id || `c${idx + 1}`,
+              name: c.name || `চরিত্র ${idx + 1}`,
+              gender: c.gender === "female" ? "female" : "male",
+              hairStyle: c.hairStyle || "swept",
+              hasMustache: Boolean(c.hasMustache),
+              shirtColor: c.shirtColor || SHIRT_PALETTE[idx % SHIRT_PALETTE.length],
+              skinTone: c.skinTone || "#E6AD91",
+              voice: c.voice || (c.gender === "female" ? "Kore" : idx % 2 === 0 ? "Puck" : "Charon"),
+            }))
+          : characters;
+
+      const allIds = nextChars.map((c) => c.id);
+      const nextScenes: VideoScene[] = parsed.scenes.map((sc, i) => {
+        const fallbackSpec = detectEnvironmentSpecFromText(
+          `${sc.heading || ""} ${sc.visualNote || ""} ${sc.caption || ""}`,
+          sc.environment || parsed.defaultEnvironment
         );
-        resetPreview();
-        onNotify("কুরো এআই দিয়ে ভিডিও দৃশ্য সাজানো হয়েছে!", "success");
+        const rawSpec = sc.environmentSpec;
+        const base = rawSpec?.base || sc.environment || fallbackSpec.base;
+        const spec: CartoonEnvironmentSpec = {
+          base,
+          label: rawSpec?.label || fallbackSpec.label,
+          timeOfDay: rawSpec?.timeOfDay || fallbackSpec.timeOfDay,
+          weather: rawSpec?.weather || fallbackSpec.weather,
+          mood: rawSpec?.mood || fallbackSpec.mood || "normal",
+          wallColor: rawSpec?.wallColor || fallbackSpec.wallColor,
+          accentColor: rawSpec?.accentColor || fallbackSpec.accentColor,
+          seating: rawSpec?.seating || fallbackSpec.seating,
+          props:
+            Array.isArray(rawSpec?.props) && rawSpec.props.length > 0
+              ? rawSpec.props
+              : fallbackSpec.props,
+        };
+
+        return {
+          id: makeId("sc"),
+          heading: sc.heading || spec.label,
+          caption: sc.caption || "",
+          spokenText: sc.spokenText || sc.caption || "",
+          speechType: sc.speechType === "narration" ? "narration" : "dialogue",
+          cameraShot: sc.cameraShot || "medium",
+          visualNote: sc.visualNote || "",
+          durationSec: Math.max(2.5, Math.min(12, Number(sc.durationSec) || 4)),
+          environment: base,
+          environmentSpec: spec,
+          speakerId: sc.speakerId || (sc.speechType === "narration" ? "" : nextChars[i % nextChars.length]?.id || ""),
+          action: sc.action || "talking",
+          presentCharacterIds:
+            Array.isArray(sc.presentCharacterIds) && sc.presentCharacterIds.length > 0
+              ? sc.presentCharacterIds
+              : allIds,
+        };
+      });
+
+      setCharacters(nextChars);
+      setScenes(nextScenes);
+      setTheme("cartoon");
+      resetPreview();
+
+      // Immediately generate synced character voices for the entire animation
+      setBuildPhase("voicing");
+      try {
+        const { mergedDuration } = await synthesizeVoicesForPlan(nextScenes, nextChars);
+        onNotify(
+          `পুরো অ্যানিমেশন ও সিঙ্ক ভয়েস তৈরি সম্পন্ন হয়েছে (${toBanglaDigits(nextScenes.length)}টি দৃশ্য · ${formatDuration(mergedDuration)})!`,
+          "success"
+        );
+      } catch (voiceErr) {
+        onNotify(
+          voiceErr instanceof Error
+            ? `দৃশ্য তৈরি হয়েছে, তবে ভয়েস সিঙ্কে সমস্যা হয়েছে: ${voiceErr.message}`
+            : "দৃশ্য তৈরি হয়েছে, তবে ভয়েস সিঙ্ক করা যায়নি।",
+          "error"
+        );
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "এআই দৃশ্য তৈরি ব্যর্থ হয়েছে।", "error");
+      onNotify(err instanceof Error ? err.message : "অ্যানিমেশন তৈরি করতে সমস্যা হয়েছে।", "error");
     } finally {
-      setIsPlanning(false);
+      setBuildPhase("idle");
+      setBuildStatusText("");
+    }
+  };
+
+  const handleRetryVoiceSync = async () => {
+    if (buildPhase !== "idle" || isExporting || scenes.length === 0) return;
+    setIsPlaying(false);
+    previewAudioRef.current?.pause();
+    setBuildPhase("voicing");
+    try {
+      const { mergedDuration } = await synthesizeVoicesForPlan(scenes, characters);
+      onNotify(`ভয়েস পুনরায় নিখুঁতভাবে সিঙ্ক হয়েছে (${formatDuration(mergedDuration)})!`, "success");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "ভয়েস সিঙ্ক করতে সমস্যা হয়েছে।", "error");
+    } finally {
+      setBuildPhase("idle");
+      setBuildStatusText("");
     }
   };
 
@@ -468,8 +787,13 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     }
 
     setIsPlaying(false);
+    previewAudioRef.current?.pause();
     setIsExporting(true);
     setExportProgress(0);
+
+    let audioCtx: AudioContext | null = null;
+    let audioSource: AudioBufferSourceNode | null = null;
+    const tracksToStop: MediaStreamTrack[] = [];
 
     try {
       const { w, h } = ASPECT_DIMS[aspect];
@@ -480,23 +804,28 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
 
       const canvasStream = canvas.captureStream(30);
       const tracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
+      tracksToStop.push(...canvasStream.getVideoTracks());
 
-      let audioEl: HTMLAudioElement | null = null;
-      let audioCtx: AudioContext | null = null;
+      let exportDuration = totalDuration;
+      let decodedBuffer: AudioBuffer | null = null;
 
-      if (useAudioTrack && attachedAudioUrl) {
-        try {
-          audioEl = new Audio(attachedAudioUrl);
-          audioEl.crossOrigin = "anonymous";
-          const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-          audioCtx = new AudioCtx();
-          const source = audioCtx.createMediaElementSource(audioEl);
-          const dest = audioCtx.createMediaStreamDestination();
-          source.connect(dest);
-          const audioTrack = dest.stream.getAudioTracks()[0];
-          if (audioTrack) tracks.push(audioTrack);
-        } catch {
-          audioEl = null;
+      if (useAudioTrack && activeAudioBlob) {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        audioCtx = new AudioCtx();
+        const arrayBuf = await activeAudioBlob.arrayBuffer();
+        decodedBuffer = await audioCtx.decodeAudioData(arrayBuf.slice(0));
+        exportDuration = Math.max(0.5, decodedBuffer.duration);
+
+        const dest = audioCtx.createMediaStreamDestination();
+        audioSource = audioCtx.createBufferSource();
+        audioSource.buffer = decodedBuffer;
+        audioSource.connect(dest);
+        const audioTrack = dest.stream.getAudioTracks()[0];
+        if (audioTrack) {
+          tracks.push(audioTrack);
+          tracksToStop.push(audioTrack);
         }
       }
 
@@ -517,20 +846,34 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
         recorder.onstop = () => resolve(new Blob(chunks, { type: "video/webm" }));
       });
 
+      drawFrame(ctx, w, h, 0, true);
       recorder.start(100);
-      if (audioEl) {
-        await audioCtx?.resume();
-        void audioEl.play();
+
+      let audioStartCtxTime = 0;
+      let audioEnded = false;
+      if (audioCtx && audioSource) {
+        await audioCtx.resume();
+        audioSource.onended = () => {
+          audioEnded = true;
+        };
+        audioStartCtxTime = audioCtx.currentTime + 0.04;
+        audioSource.start(audioStartCtxTime);
       }
 
       const startWall = performance.now();
       await new Promise<void>((resolve) => {
         const step = () => {
-          const elapsed = (performance.now() - startWall) / 1000;
-          drawFrame(ctx, w, h, elapsed);
-          setExportProgress(Math.min(100, Math.round((elapsed / totalDuration) * 100)));
-          if (elapsed >= totalDuration) {
-            resolve();
+          const elapsed =
+            audioCtx && decodedBuffer
+              ? Math.max(0, audioCtx.currentTime - audioStartCtxTime)
+              : (performance.now() - startWall) / 1000;
+
+          drawFrame(ctx, w, h, Math.min(elapsed, exportDuration), true);
+          setExportProgress(Math.min(100, Math.round((elapsed / exportDuration) * 100)));
+
+          if (elapsed >= exportDuration || audioEnded) {
+            drawFrame(ctx, w, h, exportDuration, false);
+            window.setTimeout(resolve, 120);
             return;
           }
           requestAnimationFrame(step);
@@ -539,65 +882,55 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       });
 
       recorder.stop();
-      if (audioEl) {
-        audioEl.pause();
-        audioEl.src = "";
-      }
-      await audioCtx?.close().catch(() => {});
-
       const blob = await donePromise;
       setExportedBlob(blob);
       if (exportedUrl) URL.revokeObjectURL(exportedUrl);
-      const url = URL.createObjectURL(blob);
-      setExportedUrl(url);
-      onNotify("অ্যানিমেশন ভিডিও (WebM) তৈরি সম্পন্ন হয়েছে!", "success");
+      setExportedUrl(URL.createObjectURL(blob));
+      onNotify("ভয়েস-সিঙ্কড অ্যানিমেশন ভিডিও (WebM) ডাউনলোডের জন্য প্রস্তুত!", "success");
     } catch (err) {
       console.error("Video export failed:", err);
       onNotify("ভিডিও এক্সপোর্ট করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।", "error");
     } finally {
+      try {
+        audioSource?.stop();
+      } catch {
+        // ignore
+      }
+      tracksToStop.forEach((t) => t.stop());
+      await audioCtx?.close().catch(() => {});
       setIsExporting(false);
     }
   };
 
-  const updateScene = (id: string, patch: Partial<VideoScene>) => {
-    setScenes((prev) => prev.map((sc) => (sc.id === id ? { ...sc, ...patch } : sc)));
-  };
-
-  const addScene = () => {
-    setScenes((prev) => [
-      ...prev,
-      {
-        id: makeId("sc"),
-        heading: `দৃশ্য ${prev.length + 1}`,
-        caption: "নতুন দৃশ্যের বাংলা লেখা এখানে লিখুন।",
-        durationSec: 4,
-      },
-    ]);
-  };
-
-  const removeScene = (id: string) => {
-    setScenes((prev) => (prev.length > 1 ? prev.filter((sc) => sc.id !== id) : prev));
-  };
+  const isBusy = buildPhase !== "idle" || isExporting;
 
   return (
     <div className="space-y-6 animate-kuro-fade-up">
-      {attachedAudioUrl && (
-        <audio ref={previewAudioRef} src={attachedAudioUrl} preload="metadata" />
+      {activeAudioUrl && (
+        <audio
+          ref={previewAudioRef}
+          src={activeAudioUrl}
+          preload="auto"
+          onEnded={() => {
+            setIsPlaying(false);
+            setCurrentTime(totalDuration);
+          }}
+        />
       )}
 
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h2 className="font-display text-2xl sm:text-3xl font-bold text-white [text-wrap:balance]">
-            টেক্সট-টু-অ্যানিমেশন ভিডিও স্টুডিও
+            স্ক্রিপ্ট-টু-অ্যানিমেশন স্টুডিও
           </h2>
           <p className="mt-1 text-sm text-[#8CA8C8]">
-            সম্পূর্ণ বিনামূল্যে আপনার বাংলা লেখা ও ভয়েসওভার থেকে সরাসরি অ্যানিমেশন ভিডিও (WebM) তৈরি ও ডাউনলোড করুন।
+            শুধু আপনার বাংলা স্ক্রিপ্টটি দিন—এআই নিজেই বুঝে পরিবেশ, চরিত্র, আবহ ও সিঙ্ক করা ভয়েসসহ পুরো অ্যানিমেশন তৈরি করবে।
           </p>
         </div>
 
         <button
           type="button"
-          onClick={() => onSaveProject(title, aspect, theme, animation, scenes)}
+          onClick={() => onSaveProject(title, aspect, theme, animation, scenes, characters)}
           className="inline-flex items-center gap-2 rounded-xl border border-[#243B5C] bg-[#0D1829] px-4 py-2.5 text-sm font-medium text-[#D6E6FA] transition-colors hover:border-[#38BDF8] hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
         >
           <BookmarkPlus className="h-4 w-4 text-[#38BDF8]" />
@@ -606,8 +939,123 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
-        {/* Left: Live Canvas Preview & Export */}
-        <div className="lg:col-span-7 space-y-4">
+        {/* Right first on mobile so users start with the Script, Left on desktop for balanced studio preview */}
+        <aside className="lg:col-span-5 lg:order-2 space-y-4">
+          <div className="rounded-2xl border border-[#1E3352] bg-[#0C1627] p-5 space-y-4">
+            <div className="space-y-1.5">
+              <label htmlFor="kuro-script-input" className="block text-sm font-semibold text-white">
+                আপনার বাংলা স্ক্রিপ্ট লিখুন বা পেস্ট করুন
+              </label>
+              <p className="text-xs text-[#7FA0C4]">
+                গল্প, সংলাপ, পরিবেশের বর্ণনা—সব একসাথে লিখুন। এআই পুরো স্ক্রিপ্ট পড়ে কোথায় কী অ্যানিমেশন দরকার তা নিজেই সাজিয়ে নেবে।
+              </p>
+            </div>
+
+            <textarea
+              id="kuro-script-input"
+              value={scriptText}
+              onChange={(e) => setScriptText(e.target.value)}
+              rows={7}
+              placeholder={"উদাহরণ:\nরাত। বাইরে ঝুম বৃষ্টি হচ্ছে।\nফ্ল্যাটের দরজার সামনে সাকিব ভীত হয়ে দাঁড়িয়ে আছে।\nনাদিয়া: এত রাতে কে এসেছে?\nসাকিব: দরজা খোলো নাদিয়া, জরুরি কথা আছে..."}
+              className="w-full resize-y rounded-xl border border-[#1B2E4B] bg-[#070E1A] p-3.5 text-sm leading-relaxed text-white placeholder:text-[#4F6B8C] focus:border-[#38BDF8] focus:outline-none"
+            />
+
+            <button
+              type="button"
+              onClick={handleCreateAnimationFromScript}
+              disabled={isBusy}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#38BDF8] px-4 py-3 text-sm font-semibold text-[#04111F] transition-colors hover:bg-[#7DD3FC] disabled:opacity-60 cursor-pointer"
+            >
+              {buildPhase !== "idle" ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>{buildPhase === "planning" ? "স্ক্রিপ্ট বিশ্লেষণ হচ্ছে..." : "ভয়েস সিঙ্ক হচ্ছে..."}</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-4 w-4" />
+                  <span>স্ক্রিপ্ট বুঝে অ্যানিমেশন তৈরি করুন</span>
+                </>
+              )}
+            </button>
+
+            {buildPhase !== "idle" && buildStatusText && (
+              <div className="rounded-xl border border-[#1E3B5C] bg-[#0A182B] px-3.5 py-2.5 text-xs text-[#9CD9FF]">
+                {buildStatusText}
+              </div>
+            )}
+          </div>
+
+          {/* Clean Read-Only AI Plan Overview (Zero manual dropdown clutter!) */}
+          <div className="rounded-2xl border border-[#1E3352] bg-[#0C1627] p-5 space-y-3.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-white truncate">{title}</h3>
+                {directorSummary ? (
+                  <p className="mt-1 text-xs leading-relaxed text-[#8CA8C8]">{directorSummary}</p>
+                ) : (
+                  <p className="mt-1 text-xs text-[#7FA0C4]">
+                    স্ক্রিপ্ট দিলে এখানে এআই-এর বোঝা দৃশ্য ও চরিত্রের সারাংশ দেখাবে।
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {characters.length > 0 && (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-[#172842] pt-3 text-xs text-[#B8CCE4]">
+                <span className="text-[#6E8EB0]">চরিত্র:</span>
+                {characters.map((ch) => (
+                  <span key={ch.id} className="inline-flex items-center gap-1.5">
+                    <span
+                      className="h-2.5 w-2.5 rounded-full"
+                      style={{ backgroundColor: ch.shirtColor }}
+                    />
+                    <span>{ch.name}</span>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="max-h-[280px] space-y-2 overflow-y-auto pr-1 border-t border-[#172842] pt-3">
+              {scenes.map((sc, idx) => {
+                const seg = sceneTimeline[idx];
+                const active = idx === activeSceneIndex;
+                const envLabel =
+                  sc.environmentSpec?.label || detectEnvironmentSpecFromText(sc.caption, sc.environment).label;
+                return (
+                  <button
+                    key={sc.id}
+                    type="button"
+                    onClick={() => handleScrub(seg?.startSec ?? 0)}
+                    className={`w-full text-left rounded-xl border px-3 py-2.5 transition-colors cursor-pointer ${
+                      active
+                        ? "border-[#38BDF8]/70 bg-[#0F2138]"
+                        : "border-[#162740] bg-[#08111F] hover:border-[#243B5C]"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-white truncate">
+                        <span className="font-mono-num text-[#38BDF8] mr-1.5">
+                          {String(idx + 1).padStart(2, "0")}.
+                        </span>
+                        {envLabel}
+                      </span>
+                      <span className="font-mono-num text-[11px] text-[#7FA0C4] shrink-0">
+                        {formatDuration(seg?.startSec ?? 0)}
+                      </span>
+                    </div>
+                    <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-[#A7C0DD]">
+                      {sc.caption}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </aside>
+
+        {/* Left: Live 2D Cartoon Canvas Preview & Export */}
+        <div className="lg:col-span-7 lg:order-1 space-y-4">
           <div className="rounded-2xl border border-[#1E3352] bg-[#0C1627] p-4 sm:p-5">
             <div className="flex items-center justify-center rounded-xl bg-[#050A13] p-2 overflow-hidden">
               <canvas
@@ -618,17 +1066,37 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
               />
             </div>
 
+            {/* Scrubber */}
+            <div className="mt-3 flex items-center gap-3">
+              <span className="font-mono-num text-[11px] text-[#8CA8C8] w-10">
+                {formatDuration(currentTime)}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={Math.max(0.5, totalDuration)}
+                step={0.05}
+                value={Math.min(currentTime, totalDuration)}
+                onChange={(e) => handleScrub(Number(e.target.value))}
+                aria-label="ভিডিও টাইমলাইন"
+                className="flex-1 accent-[#38BDF8] h-1.5 rounded-lg bg-[#15253E] cursor-pointer"
+              />
+              <span className="font-mono-num text-[11px] text-[#8CA8C8] w-10 text-right">
+                {formatDuration(totalDuration)}
+              </span>
+            </div>
+
             {/* Playback & Export Controls */}
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={togglePlay}
-                  disabled={isExporting}
+                  disabled={isBusy}
                   className="inline-flex items-center gap-2 rounded-lg bg-[#38BDF8] px-4 py-2 text-sm font-semibold text-[#04111F] hover:bg-[#7DD3FC] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {isPlaying ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-                  <span>{isPlaying ? "পজ" : "প্রিভিউ প্লে"}</span>
+                  <span>{isPlaying ? "পজ" : "প্লে করুন"}</span>
                 </button>
                 <button
                   type="button"
@@ -639,15 +1107,12 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                 >
                   <RotateCcw className="h-4 w-4" />
                 </button>
-                <span className="ml-1 font-mono-num text-xs text-[#8CA8C8]">
-                  {formatDuration(currentTime)} / {formatDuration(totalDuration)}
-                </span>
               </div>
 
               <button
                 type="button"
                 onClick={handleExportVideo}
-                disabled={isExporting}
+                disabled={isBusy}
                 className="inline-flex items-center gap-2 rounded-lg border border-[#38BDF8]/60 bg-[#38BDF8]/15 px-4 py-2 text-sm font-semibold text-[#7DD3FC] hover:bg-[#38BDF8] hover:text-[#04111F] transition-colors disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {isExporting ? (
@@ -658,7 +1123,7 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                 ) : (
                   <>
                     <Download className="h-4 w-4" />
-                    <span>ভিডিও তৈরি ও এক্সপোর্ট</span>
+                    <span>ভিডিও ডাউনলোড</span>
                   </>
                 )}
               </button>
@@ -673,7 +1138,6 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
               </div>
             )}
 
-            {/* Ready Exported Video Actions */}
             {exportedBlob && exportedUrl && (
               <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#224268] bg-[#0F2038] px-4 py-3">
                 <div className="text-xs sm:text-sm text-[#D6E6FA]">
@@ -688,7 +1152,7 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#38BDF8] px-3 py-1.5 text-xs font-semibold text-[#04111F] hover:bg-[#7DD3FC] whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>ডাউনলোড</span>
+                    <span>সেভ</span>
                   </button>
                   <button
                     type="button"
@@ -697,7 +1161,7 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                         exportedBlob,
                         `${sanitizeFilename(title)}.webm`,
                         title,
-                        `Smiling Kuro Studio দিয়ে তৈরি বাংলা অ্যানিমেশন ভিডিও: ${title}`
+                        `Smiling Kuro Studio দিয়ে তৈরি বাংলা অ্যানিমেশন: ${title}`
                       );
                       if (res === "downloaded") onNotify("ভিডিওটি ডাউনলোড করা হয়েছে শেয়ার করার জন্য।", "info");
                     }}
@@ -711,11 +1175,58 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
             )}
           </div>
 
-          {/* Style Options Row */}
-          <div className="rounded-2xl border border-[#1E3352] bg-[#0C1627] p-5 space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          {/* Minimal Format & Voice Sync Status Bar */}
+          <div className="rounded-2xl border border-[#1E3352] bg-[#0C1627] p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                {usingSynced ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-[#38BDF8]" />
+                ) : (
+                  <Volume2 className="h-4 w-4 shrink-0 text-[#38BDF8]" />
+                )}
+                <span className="truncate text-xs sm:text-sm font-medium text-white">
+                  {usingSynced
+                    ? `ভয়েস ও অ্যানিমেশন সিঙ্ক সম্পন্ন · ${formatDuration(syncedAudioDuration)}`
+                    : usingAttached
+                    ? `ভয়েস স্টুডিও অডিও যুক্ত: ${attachedAudioTitle || "বাংলা অডিও"}`
+                    : "স্ক্রিপ্ট দিলে ভয়েসও স্বয়ংক্রিয়ভাবে সিঙ্ক হবে"}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleRetryVoiceSync}
+                  disabled={isBusy}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#243B5C] bg-[#101E33] px-2.5 py-1.5 text-xs font-medium text-[#D6E6FA] hover:border-[#38BDF8] hover:text-white disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                >
+                  <Volume2 className="h-3.5 w-3.5 text-[#38BDF8]" />
+                  <span>{hasSynced ? "ভয়েস রি-সিঙ্ক" : "ভয়েস সিঙ্ক"}</span>
+                </button>
+
+                {(hasSynced || hasAttached) && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={useAudioTrack}
+                    onClick={() => setUseAudioTrack(!useAudioTrack)}
+                    className={`relative h-5 w-10 shrink-0 rounded-full transition-colors cursor-pointer ${
+                      useAudioTrack ? "bg-[#38BDF8]" : "bg-[#1E3352]"
+                    }`}
+                  >
+                    <span
+                      className={`block h-4 w-4 rounded-full bg-white transition-transform duration-150 ${
+                        useAudioTrack ? "translate-x-[22px]" : "translate-x-0.5"
+                      }`}
+                    />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-t border-[#172842] pt-3.5">
               <div>
-                <label className="block text-xs font-medium text-[#8CA8C8] mb-2">ভিডিও সাইজ (অনুপাত)</label>
+                <label className="block text-xs font-medium text-[#8CA8C8] mb-2">ভিডিও সাইজ</label>
                 <div className="flex flex-wrap gap-1.5">
                   {(Object.keys(ASPECT_DIMS) as VideoAspect[]).map((key) => (
                     <button
@@ -735,201 +1246,27 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#8CA8C8] mb-2">টেক্সট অ্যানিমেশন</label>
+                <label className="block text-xs font-medium text-[#8CA8C8] mb-2">ভিজ্যুয়াল স্টাইল</label>
                 <div className="flex flex-wrap gap-1.5">
-                  {ANIMATIONS.map((an) => (
+                  {THEMES.map((t) => (
                     <button
-                      key={an.id}
+                      key={t.id}
                       type="button"
-                      onClick={() => setAnimation(an.id)}
+                      onClick={() => setTheme(t.id)}
                       className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        animation === an.id
+                        theme === t.id
                           ? "border-[#38BDF8] bg-[#38BDF8]/15 text-[#7DD3FC]"
                           : "border-[#1A2D49] bg-[#091220] text-[#9AB4D3] hover:text-white"
                       }`}
                     >
-                      {an.label}
+                      {t.label}
                     </button>
                   ))}
                 </div>
               </div>
             </div>
-
-            <div>
-              <label className="block text-xs font-medium text-[#8CA8C8] mb-2">ব্যাকগ্রাউন্ড থিম</label>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                {THEMES.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setTheme(t.id)}
-                    className={`group overflow-hidden rounded-xl border text-left transition-colors cursor-pointer ${
-                      theme === t.id ? "border-[#38BDF8]" : "border-[#1A2D49] hover:border-[#2C4A73]"
-                    }`}
-                  >
-                    <div className="relative h-12 w-full bg-[#091528]">
-                      {t.bgPreview ? (
-                        <img
-                          src={t.bgPreview}
-                          alt={t.label}
-                          referrerPolicy="no-referrer"
-                          className="h-full w-full object-cover"
-                        />
-                      ) : t.id === "wave" ? (
-                        <div className="h-full w-full bg-gradient-to-br from-[#0EA5E9]/35 via-[#091528] to-[#050A14]" />
-                      ) : (
-                        <div className="h-full w-full bg-gradient-to-br from-[#122036] to-[#060B14]" />
-                      )}
-                    </div>
-                    <div className="px-2.5 py-1.5 text-[11px] font-medium text-[#D6E6FA] truncate">
-                      {t.label}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Attached Voiceover Toggle */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#172842] pt-3.5">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Volume2 className="h-4 w-4 shrink-0 text-[#38BDF8]" />
-                <div className="min-w-0">
-                  <p className="truncate text-xs font-medium text-white">
-                    {attachedAudioUrl
-                      ? `ভয়েসওভার সংযুক্ত: ${attachedAudioTitle || "তৈরি করা বাংলা অডিও"}`
-                      : "কোনো ভয়েসওভার সংযুক্ত নেই (আগে ভয়েস স্টুডিওতে অডিও তৈরি করুন)"}
-                  </p>
-                </div>
-              </div>
-              {attachedAudioUrl && (
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={useAudioTrack}
-                  onClick={() => setUseAudioTrack(!useAudioTrack)}
-                  className={`relative h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
-                    useAudioTrack ? "bg-[#38BDF8]" : "bg-[#1E3352]"
-                  }`}
-                >
-                  <span
-                    className={`block h-5 w-5 rounded-full bg-white transition-transform duration-150 ${
-                      useAudioTrack ? "translate-x-[22px]" : "translate-x-0.5"
-                    }`}
-                  />
-                </button>
-              )}
-            </div>
           </div>
         </div>
-
-        {/* Right: AI Scene Generator & Scene Editor */}
-        <aside className="lg:col-span-5 space-y-4">
-          <div className="rounded-2xl border border-[#1E3352] bg-[#0C1627] p-5 space-y-3">
-            <label className="block text-sm font-semibold text-white">ভিডিও শিরোনাম</label>
-            <input
-              type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="ভিডিওর নাম লিখুন..."
-              className="w-full rounded-xl border border-[#1B2E4B] bg-[#070E1A] px-3.5 py-2.5 text-sm text-white focus:border-[#38BDF8] focus:outline-none"
-            />
-
-            <div className="pt-2 border-t border-[#172842]">
-              <label className="block text-xs font-medium text-[#8CA8C8] mb-2">
-                এআই দিয়ে স্বয়ংক্রিয় দৃশ্য তৈরি করুন
-              </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={aiPrompt}
-                  onChange={(e) => setAiPrompt(e.target.value)}
-                  placeholder="যেমন: বৃষ্টির দিনের ছোট গল্প..."
-                  className="flex-1 min-w-0 rounded-xl border border-[#1B2E4B] bg-[#070E1A] px-3 py-2 text-xs sm:text-sm text-white placeholder:text-[#4F6B8C] focus:border-[#38BDF8] focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={handlePlanScenesWithAi}
-                  disabled={isPlanning}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#38BDF8] px-3.5 py-2 text-xs font-semibold text-[#04111F] hover:bg-[#7DD3FC] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  {isPlanning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                  <span>সাজান</span>
-                </button>
-              </div>
-              {scriptSeedText && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setScenes(splitScriptToScenes(scriptSeedText));
-                    resetPreview();
-                    onNotify("ভয়েস স্টুডিওর লেখা দৃশ্যে যুক্ত করা হয়েছে।", "info");
-                  }}
-                  className="mt-2 text-xs font-medium text-[#7DD3FC] hover:text-white cursor-pointer"
-                >
-                  ভয়েস স্টুডিওর বর্তমান লেখা থেকে দৃশ্য নিন
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-[#1E3352] bg-[#0C1627] p-5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-white">দৃশ্য তালিকা ({scenes.length})</h3>
-              <button
-                type="button"
-                onClick={addScene}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#243B5C] bg-[#101E33] px-2.5 py-1 text-xs font-medium text-[#D6E6FA] hover:border-[#38BDF8] hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5 text-[#38BDF8]" />
-                <span>নতুন দৃশ্য</span>
-              </button>
-            </div>
-
-            <div className="max-h-[420px] space-y-3 overflow-y-auto pr-1">
-              {scenes.map((sc, idx) => (
-                <div key={sc.id} className="rounded-xl border border-[#1A2D49] bg-[#091220] p-3.5 space-y-2">
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono-num text-xs text-[#38BDF8]">{String(idx + 1).padStart(2, "0")}.</span>
-                    <input
-                      type="text"
-                      value={sc.heading}
-                      onChange={(e) => updateScene(sc.id, { heading: e.target.value })}
-                      className="flex-1 min-w-0 bg-transparent text-xs font-semibold text-white focus:outline-none border-b border-transparent focus:border-[#38BDF8]"
-                    />
-                    <input
-                      type="number"
-                      min={2}
-                      max={15}
-                      value={sc.durationSec}
-                      onChange={(e) =>
-                        updateScene(sc.id, { durationSec: Math.max(2, Math.min(15, Number(e.target.value) || 3)) })
-                      }
-                      aria-label="সময় (সেকেন্ড)"
-                      className="w-12 rounded-md border border-[#1E3352] bg-[#0C1627] px-1.5 py-0.5 text-center font-mono-num text-xs text-[#B8CCE4]"
-                    />
-                    <span className="text-[11px] text-[#6E8EB0]">সে.</span>
-                    <button
-                      type="button"
-                      onClick={() => removeScene(sc.id)}
-                      disabled={scenes.length <= 1}
-                      aria-label="দৃশ্য মুছুন"
-                      className="text-[#6E8EB0] hover:text-rose-300 disabled:opacity-30 cursor-pointer"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-
-                  <textarea
-                    value={sc.caption}
-                    onChange={(e) => updateScene(sc.id, { caption: e.target.value })}
-                    rows={2}
-                    className="w-full resize-none rounded-lg border border-[#182B47] bg-[#060D18] p-2 text-xs leading-relaxed text-[#E2EEFC] focus:border-[#38BDF8] focus:outline-none"
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
-        </aside>
       </div>
     </div>
   );

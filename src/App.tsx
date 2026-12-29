@@ -15,6 +15,7 @@ import {
   SAMPLE_SCRIPTS,
   STYLE_OPTIONS,
   VOICE_PRESETS,
+  type CartoonCharacter,
   type ChatMessage,
   type GeneratedAudioItem,
   type SavedVideoProject,
@@ -29,6 +30,7 @@ import {
 import {
   base64ToBlob,
   downloadBlob,
+  getWavDuration,
   makeId,
   sanitizeFilename,
   shareMediaFile,
@@ -88,6 +90,7 @@ export default function App() {
   const [videoProjects, setVideoProjects] = useState<SavedVideoProject[]>(() => loadVideoProjects());
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>(() => loadChatMessages());
   const [videoSeedText, setVideoSeedText] = useState(() => loadDraftText() || SAMPLE_SCRIPTS[0].text);
+  const [activeVideoProject, setActiveVideoProject] = useState<SavedVideoProject | null>(null);
 
   // Toasts
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
@@ -174,7 +177,8 @@ export default function App() {
         const mimeType = data.mimeType || "audio/wav";
         const blob = base64ToBlob(data.audioBase64, mimeType);
         const words = targetText.split(/\s+/).length;
-        const estDuration = Math.max(2, Math.round(words * 0.48));
+        const realDur = await getWavDuration(blob);
+        const estDuration = realDur > 0.2 ? realDur : Math.max(2, Math.round(words * 0.48));
 
         const item: GeneratedAudioItem = {
           id: makeId("aud"),
@@ -303,24 +307,27 @@ export default function App() {
     aspect: VideoAspect,
     theme: VideoThemeId,
     animation: VideoAnimationId,
-    scenes: VideoScene[]
+    scenes: VideoScene[],
+    characters: CartoonCharacter[]
   ) => {
     const proj: SavedVideoProject = {
       id: makeId("vid"),
-      title: title.trim() || "বাংলা অ্যানিমেশন ভিডিও",
+      title: title.trim() || "বাংলা কার্টুন অ্যানিমেশন",
       aspect,
       theme,
       animation,
       scenes,
+      characters,
       updatedAt: Date.now(),
     };
     setVideoProjects((prev) => [proj, ...prev]);
-    notify("ভিডিও প্রজেক্ট লাইব্রেরিতে সেভ হয়েছে!", "success");
+    notify("কার্টুন ভিডিও প্রজেক্ট লাইব্রেরিতে সেভ হয়েছে!", "success");
   };
 
   const handleOpenSavedVideo = (proj: SavedVideoProject) => {
     const combined = proj.scenes.map((s) => s.caption).join("\n");
     setVideoSeedText(combined);
+    setActiveVideoProject(proj);
     setActiveTab("video");
     notify(`“${proj.title}” ভিডিও স্টুডিওতে লোড করা হয়েছে।`, "info");
   };
@@ -404,16 +411,19 @@ export default function App() {
     notify(`লেখা যোগ হয়েছে: “${spoken}”`, "success");
   };
 
+  if (showSplash) {
+    return (
+      <SplashScreen
+        onEnter={(target) => {
+          if (target) setActiveTab(target);
+          setShowSplash(false);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#070D17] text-[#E8F1FC] flex flex-col">
-      {showSplash && (
-        <SplashScreen
-          onEnter={(target) => {
-            if (target) setActiveTab(target);
-            setShowSplash(false);
-          }}
-        />
-      )}
 
       {/* Clean 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 border-b border-[#162640] bg-[#070D17]/90 backdrop-blur-md">
@@ -537,8 +547,10 @@ export default function App() {
           <VideoStudio
             scriptSeedText={videoSeedText}
             attachedAudioUrl={currentAudioUrl}
+            attachedAudioBlob={currentAudioBlob}
             attachedAudioTitle={currentAudio?.title || ""}
             attachedAudioDuration={currentAudio?.durationSec || 0}
+            initialProject={activeVideoProject}
             onSaveProject={handleSaveVideoProject}
             onNotify={notify}
           />

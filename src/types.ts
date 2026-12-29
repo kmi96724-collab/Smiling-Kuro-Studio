@@ -173,15 +173,118 @@ export interface GeneratedAudioItem {
   mimeType: string;
 }
 
+export type CartoonEnvironment =
+  | "office"
+  | "cafe"
+  | "home"
+  | "doorway"
+  | "bedroom"
+  | "kitchen"
+  | "park"
+  | "classroom"
+  | "street"
+  | "studio"
+  | "village"
+  | "beach"
+  | "hospital"
+  | "library";
+
+export type CartoonTimeOfDay = "day" | "morning" | "evening" | "night" | "sunset";
+export type CartoonWeather = "clear" | "rain" | "cloudy";
+export type CartoonSeating = "seated" | "standing";
+export type CartoonMood = "normal" | "happy" | "sad" | "tense" | "mystery";
+export type CartoonCameraShot = "wide" | "medium" | "closeup";
+
+export interface CartoonEnvironmentSpec {
+  base: CartoonEnvironment;
+  label: string;
+  timeOfDay: CartoonTimeOfDay;
+  weather: CartoonWeather;
+  mood?: CartoonMood;
+  wallColor: string;
+  accentColor: string;
+  seating: CartoonSeating;
+  props: string[];
+}
+
+export type CartoonHairStyle = "swept" | "curly" | "bald" | "short" | "long" | "bun";
+
+export type CartoonAction =
+  | "talking"
+  | "pointing"
+  | "happy"
+  | "surprised"
+  | "thinking"
+  | "worried"
+  | "sad";
+
+export interface CartoonCharacter {
+  id: string;
+  name: string;
+  gender: "male" | "female";
+  hairStyle: CartoonHairStyle;
+  hasMustache: boolean;
+  shirtColor: string;
+  skinTone: string;
+  voice?: GeminiVoiceName;
+}
+
+export const CARTOON_ENVIRONMENTS: Array<{ id: CartoonEnvironment; label: string }> = [
+  { id: "office", label: "অফিস মিটিং রুম" },
+  { id: "cafe", label: "ক্যাফে / চায়ের দোকান" },
+  { id: "home", label: "ঘর / বসার ঘর" },
+  { id: "doorway", label: "ফ্ল্যাটের দরজা / বারান্দা" },
+  { id: "bedroom", label: "শোবার ঘর" },
+  { id: "kitchen", label: "রান্নাঘর" },
+  { id: "park", label: "পার্ক / প্রকৃতি" },
+  { id: "village", label: "গ্রাম / নদীপাড়" },
+  { id: "beach", label: "সমুদ্র সৈকত" },
+  { id: "classroom", label: "শ্রেণিকক্ষ" },
+  { id: "library", label: "লাইব্রেরি" },
+  { id: "hospital", label: "হাসপাতাল" },
+  { id: "street", label: "শহরের রাস্তা" },
+  { id: "studio", label: "পডকাস্ট স্টুডিও" },
+];
+
+export const CARTOON_ACTIONS: Array<{ id: CartoonAction; label: string }> = [
+  { id: "talking", label: "কথা বলা" },
+  { id: "pointing", label: "আঙুল দেখানো" },
+  { id: "happy", label: "হাসিমুখ" },
+  { id: "surprised", label: "অবাক হওয়া" },
+  { id: "thinking", label: "চিন্তাশীল" },
+  { id: "worried", label: "চিন্তিত / ভীত" },
+  { id: "sad", label: "দুঃখিত" },
+];
+
+export const CARTOON_HAIR_STYLES: Array<{ id: CartoonHairStyle; label: string }> = [
+  { id: "swept", label: "সাজানো চুল" },
+  { id: "curly", label: "কোঁকড়া চুল" },
+  { id: "short", label: "ছোট চুল" },
+  { id: "bald", label: "টাক মাথা" },
+  { id: "long", label: "লম্বা চুল" },
+  { id: "bun", label: "খোঁপা" },
+];
+
 export interface VideoScene {
   id: string;
   heading: string;
   caption: string;
+  spokenText?: string;
+  speechType?: "dialogue" | "narration";
+  cameraShot?: CartoonCameraShot;
+  visualNote?: string;
   durationSec: number;
+  startSec?: number;
+  endSec?: number;
+  environment?: CartoonEnvironment;
+  environmentSpec?: CartoonEnvironmentSpec;
+  speakerId?: string;
+  action?: CartoonAction;
+  presentCharacterIds?: string[];
 }
 
 export type VideoAspect = "16:9" | "9:16" | "1:1";
-export type VideoThemeId = "aurora" | "starlight" | "wave" | "minimal";
+export type VideoThemeId = "cartoon" | "aurora" | "starlight" | "wave" | "minimal";
 export type VideoAnimationId = "fade-up" | "typewriter" | "slide" | "focus";
 
 export interface SavedVideoProject {
@@ -191,6 +294,7 @@ export interface SavedVideoProject {
   theme: VideoThemeId;
   animation: VideoAnimationId;
   scenes: VideoScene[];
+  characters?: CartoonCharacter[];
   updatedAt: number;
 }
 

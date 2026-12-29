@@ -259,7 +259,7 @@ app.post("/api/chat", async (req, res) => {
     const mode = req.body?.mode === "video-scenes" ? "video-scenes" : "assistant";
 
     if (mode === "video-scenes") {
-      const prompt = getString(req.body?.prompt, 4000);
+      const prompt = getString(req.body?.prompt, 6000);
       if (!prompt) {
         res.status(400).json({ error: "দৃশ্য তৈরির জন্য একটি বিষয় বা স্ক্রিপ্ট লিখুন।" });
         return;
@@ -267,34 +267,206 @@ app.post("/api/chat", async (req, res) => {
 
       const interaction = await ai.interactions.create({
         model: "gemini-helium",
-        input: `নিচের বাংলা বিষয় বা স্ক্রিপ্টটিকে ৩ থেকে ৬টি আকর্ষণীয় ও সংক্ষিপ্ত অ্যানিমেশন ভিডিও দৃশ্যে (scene) ভাগ করো:\n\n${prompt}`,
+        input: `নিচের বাংলা গল্প/নাটক/স্ক্রিপ্টটি প্রথম থেকে শেষ পর্যন্ত অত্যন্ত মনোযোগ দিয়ে পড়ো। বুঝে নাও কোথায় কোন ঘটনা ঘটছে, কোন লাইনটি পরিবেশ বা মঞ্চ-নির্দেশনা (stage direction) আর কোনটি চরিত্রের সংলাপ বা বর্ণনা (narration)। সেই অনুযায়ী শুরু থেকে শেষ পর্যন্ত একটি সম্পূর্ণ, জীবন্ত ও ধারাবাহিক ২ডি কার্টুন অ্যানিমেশন পরিকল্পনা JSON আকারে তৈরি করো:\n\n${prompt}`,
         system_instruction:
-          "You are a creative Bengali video director for Smiling Kuro Studio. Output strictly valid JSON matching the requested schema. Every heading and caption must be crisp, emotional, natural Bengali text suitable for kinetic typography animation.",
+          "You are a master 2D cartoon animation director for Smiling Kuro Studio. Output strictly valid JSON matching the schema.\n" +
+          "CORE RULES:\n" +
+          "1) READ THE ENTIRE SCRIPT FIRST. Never break tiny stage directions like 'রাত।' or 'ফ্ল্যাটের দরজা।' into pointless 3-second filler scenes! Instead, absorb scene headers & stage directions (time, place, weather, actions, sound cues) into the RIGHT scene's environmentSpec, mood, props, cameraShot, and visualNote.\n" +
+          "2) Build a tight, well-paced sequence of 3 to 9 meaningful animation scenes covering the entire script accurately from start to finish.\n" +
+          "3) TRACK LOCATION PER SCENE: Do NOT stamp one location across the whole video! If scene 1 is at a flat/apartment doorway ('doorway'), scene 2 is inside the living room ('home'), scene 3 is a bedroom ('bedroom'), scene 4 is a kitchen ('kitchen'), scene 5 is a rainy street ('street'), and scene 6 is a hospital ('hospital') — set each scene's environment accurately to where THAT specific moment takes place.\n" +
+          "4) Available environments: office, cafe, home, doorway, bedroom, kitchen, park, classroom, street, studio, village, beach, hospital, library.\n" +
+          "5) For every scene set environmentSpec:\n" +
+          "   - base: exact environment for THIS scene\n" +
+          "   - label: short natural Bengali setting label (e.g. 'রাতের ফ্ল্যাটের দরজা', 'বৃষ্টির শহরের রাস্তা', 'বসার ঘর')\n" +
+          "   - timeOfDay: 'day' | 'morning' | 'evening' | 'sunset' | 'night'\n" +
+          "   - weather: 'clear' | 'rain' | 'cloudy'\n" +
+          "   - mood: 'normal' | 'happy' | 'sad' | 'tense' | 'mystery' (match emotional tone of the moment!)\n" +
+          "   - seating: 'seated' only when sitting around desk/table/sofa/bed/cafe/office/classroom/studio, 'standing' at doorway, street, park, village, beach, hospital corridor, walking or confronting.\n" +
+          "   - wallColor: hex fitting the scene & timeOfDay; accentColor: hex fitting lights/mood\n" +
+          "   - props: relevant items strictly from ['laptop', 'books', 'teacup', 'moon', 'stars', 'sun', 'cloud', 'rain', 'lamp', 'clock', 'plant', 'boat', 'river', 'mountain', 'umbrella', 'flowers', 'board', 'mic', 'bed', 'door', 'sofa', 'fan']\n" +
+          "6) Extract EVERY distinct character mentioned in the script (up to 6) with exact Bengali names, gender, varied hairStyle, hasMustache, distinct flat-cel shirtColor hex, natural South Asian skinTone hex, and distinct fitting Gemini voice ('Charon', 'Puck', 'Kore', 'Fenrir', 'Zephyr').\n" +
+          "7) SPEECH & NARRATION: For each scene:\n" +
+          "   - speechType: 'dialogue' when a specific character speaks, or 'narration' when it describes atmosphere/action without a character speaking.\n" +
+          "   - caption: concise natural Bengali line shown on screen (for dialogue include ONLY the spoken words or 'নাম: কথা', never raw bracketed stage directions).\n" +
+          "   - spokenText: clean natural Bengali text ready to be spoken aloud by TTS (strip speaker name prefixes, colons, parentheses, asterisks, and raw stage directions so it sounds smooth and natural!).\n" +
+          "   - cameraShot: 'wide' (establish location/group), 'medium' (conversation), or 'closeup' (emotional/dramatic line).\n" +
+          "   - action: 'talking' | 'pointing' | 'happy' | 'surprised' | 'thinking' | 'worried' | 'sad'.\n" +
+          "   - visualNote: brief Bengali note explaining what happens visually in this scene (1 short sentence).\n" +
+          "   - speakerId: character id speaking (or '' for narration, though still list visible characters in presentCharacterIds).",
         response_format: {
           type: "text",
           mime_type: "application/json",
           schema: {
             type: "object",
             properties: {
-              title: { type: "string", description: "Short Bengali title for the video." },
+              title: { type: "string", description: "Short Bengali title for the animation." },
+              directorSummary: {
+                type: "string",
+                description: "1-2 short Bengali sentences summarizing how the script was understood and animated.",
+              },
+              defaultEnvironment: {
+                type: "string",
+                enum: [
+                  "office",
+                  "cafe",
+                  "home",
+                  "doorway",
+                  "bedroom",
+                  "kitchen",
+                  "park",
+                  "classroom",
+                  "street",
+                  "studio",
+                  "village",
+                  "beach",
+                  "hospital",
+                  "library",
+                ],
+              },
+              characters: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    name: { type: "string" },
+                    gender: { type: "string", enum: ["male", "female"] },
+                    hairStyle: {
+                      type: "string",
+                      enum: ["swept", "curly", "bald", "short", "long", "bun"],
+                    },
+                    hasMustache: { type: "boolean" },
+                    shirtColor: { type: "string" },
+                    skinTone: { type: "string" },
+                    voice: {
+                      type: "string",
+                      enum: ["Charon", "Puck", "Kore", "Fenrir", "Zephyr"],
+                    },
+                  },
+                  required: ["id", "name", "gender", "hairStyle", "hasMustache", "shirtColor", "skinTone", "voice"],
+                },
+              },
               scenes: {
                 type: "array",
                 items: {
                   type: "object",
                   properties: {
-                    heading: { type: "string", description: "Short 2-5 word Bengali title for the scene." },
-                    caption: { type: "string", description: "Natural 1-2 sentence Bengali narration caption." },
-                    durationSec: { type: "integer", description: "Suggested duration in seconds between 3 and 10." },
+                    heading: { type: "string" },
+                    caption: { type: "string" },
+                    spokenText: { type: "string" },
+                    speechType: { type: "string", enum: ["dialogue", "narration"] },
+                    cameraShot: { type: "string", enum: ["wide", "medium", "closeup"] },
+                    visualNote: { type: "string" },
+                    durationSec: { type: "integer" },
+                    environment: {
+                      type: "string",
+                      enum: [
+                        "office",
+                        "cafe",
+                        "home",
+                        "doorway",
+                        "bedroom",
+                        "kitchen",
+                        "park",
+                        "classroom",
+                        "street",
+                        "studio",
+                        "village",
+                        "beach",
+                        "hospital",
+                        "library",
+                      ],
+                    },
+                    environmentSpec: {
+                      type: "object",
+                      properties: {
+                        base: {
+                          type: "string",
+                          enum: [
+                            "office",
+                            "cafe",
+                            "home",
+                            "doorway",
+                            "bedroom",
+                            "kitchen",
+                            "park",
+                            "classroom",
+                            "street",
+                            "studio",
+                            "village",
+                            "beach",
+                            "hospital",
+                            "library",
+                          ],
+                        },
+                        label: { type: "string" },
+                        timeOfDay: {
+                          type: "string",
+                          enum: ["day", "morning", "evening", "sunset", "night"],
+                        },
+                        weather: {
+                          type: "string",
+                          enum: ["clear", "rain", "cloudy"],
+                        },
+                        mood: {
+                          type: "string",
+                          enum: ["normal", "happy", "sad", "tense", "mystery"],
+                        },
+                        wallColor: { type: "string" },
+                        accentColor: { type: "string" },
+                        seating: {
+                          type: "string",
+                          enum: ["seated", "standing"],
+                        },
+                        props: {
+                          type: "array",
+                          items: { type: "string" },
+                        },
+                      },
+                      required: [
+                        "base",
+                        "label",
+                        "timeOfDay",
+                        "weather",
+                        "mood",
+                        "wallColor",
+                        "accentColor",
+                        "seating",
+                        "props",
+                      ],
+                    },
+                    speakerId: { type: "string" },
+                    action: {
+                      type: "string",
+                      enum: ["talking", "pointing", "happy", "surprised", "thinking", "worried", "sad"],
+                    },
+                    presentCharacterIds: {
+                      type: "array",
+                      items: { type: "string" },
+                    },
                   },
-                  required: ["heading", "caption", "durationSec"],
+                  required: [
+                    "heading",
+                    "caption",
+                    "spokenText",
+                    "speechType",
+                    "cameraShot",
+                    "visualNote",
+                    "durationSec",
+                    "environment",
+                    "environmentSpec",
+                    "speakerId",
+                    "action",
+                    "presentCharacterIds",
+                  ],
                 },
               },
             },
-            required: ["title", "scenes"],
+            required: ["title", "directorSummary", "defaultEnvironment", "characters", "scenes"],
           },
         },
         generation_config: {
-          thinking_level: "low",
+          thinking_level: "medium",
         },
         store: false,
       });
